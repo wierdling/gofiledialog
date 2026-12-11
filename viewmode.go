@@ -91,7 +91,7 @@ func newViewSwitcher(b *Browser, onChange func(ViewMode)) *widget.Select {
 }
 
 func (b *Browser) showActiveView() {
-	for _, obj := range b.stack.Objects {
+	for _, obj := range b.viewStack.Objects {
 		obj.Hide()
 	}
 	switch b.viewMode {
@@ -106,5 +106,5 @@ func (b *Browser) showActiveView() {
 			b.table.Show()
 		}
 	}
-	b.stack.Refresh()
+	b.viewStack.Refresh()
 }
