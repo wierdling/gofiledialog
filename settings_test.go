@@ -156,8 +156,14 @@ func TestDebouncedSaverIgnoresStoreSaveErrors(t *testing.T) {
 
 	saver.Flush(defaultSettings())
 	saver.Save(defaultSettings())
-	time.Sleep(10 * time.Millisecond)
 
+	// Wait for the debounced save rather than sleeping a fixed time: Windows
+	// timers have ~15 ms granularity, so a 1 ms debounce can fire later than
+	// a short sleep.
+	deadline := time.Now().Add(2 * time.Second)
+	for store.calls() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if got := store.calls(); got < 2 {
 		t.Fatalf("Save calls = %d, want at least 2", got)
 	}

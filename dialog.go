@@ -89,12 +89,15 @@ func startDir(explicit string, settings Settings) string {
 	}
 	if app := fyne.CurrentApp(); app != nil {
 		if uri, err := storage.ParseURI(app.Preferences().String(fyneLastFolderKey)); err == nil && uri != nil && uri.Scheme() == "file" {
-			if path := filepath.FromSlash(uri.Path()); isDirectory(path) {
+			if path := filepath.FromSlash(uri.Path()); isSlowPath(path) || isDirectory(path) {
 				return path
 			}
 		}
 	}
-	if isDirectory(settings.LastDir) {
+	// A network folder is not stat'ed here: if its server is offline that
+	// blocks for ~20 seconds. The browser loads it in the background and
+	// falls back to the home folder if it can't be read.
+	if settings.LastDir != "" && (isSlowPath(settings.LastDir) || isDirectory(settings.LastDir)) {
 		return settings.LastDir
 	}
 	return defaultStartDir()
@@ -183,16 +186,12 @@ func NewOpen(parent fyne.Window, opts ...Option) (*OpenDialog, error) {
 	}
 	o.startDir = startDir(o.startDir, settings)
 
-	browser, err := NewBrowser(o.startDir)
+	activeFilter := o.filters[0]
+	browser, err := newBrowser(o.startDir, &settings, activeFilter.Match, true)
 	if err != nil {
 		return nil, err
 	}
-	browser.applySettings(settings)
 	browser.SetMultiSelect(o.multi)
-	activeFilter := o.filters[0]
-	if err := browser.SetFilter(activeFilter.Match); err != nil {
-		return nil, err
-	}
 
 	d := &OpenDialog{browser: browser, filter: activeFilter}
 	win := fyne.CurrentApp().NewWindow(o.title)
@@ -293,13 +292,9 @@ func NewSave(parent fyne.Window, opts ...Option) (*SaveDialog, error) {
 	settings, _ := o.store.Load()
 	o.startDir = startDir(o.startDir, settings)
 
-	browser, err := NewBrowser(o.startDir)
-	if err != nil {
-		return nil, err
-	}
-	browser.applySettings(settings)
 	activeFilter := o.filters[0]
-	if err := browser.SetFilter(activeFilter.Match); err != nil {
+	browser, err := newBrowser(o.startDir, &settings, activeFilter.Match, true)
+	if err != nil {
 		return nil, err
 	}
 
@@ -390,11 +385,10 @@ func NewFolder(parent fyne.Window, opts ...Option) (*FolderDialog, error) {
 	settings, _ := o.store.Load()
 	o.startDir = startDir(o.startDir, settings)
 
-	browser, err := NewBrowser(o.startDir)
+	browser, err := newBrowser(o.startDir, &settings, nil, true)
 	if err != nil {
 		return nil, err
 	}
-	browser.applySettings(settings)
 
 	d := &FolderDialog{browser: browser}
 	win := fyne.CurrentApp().NewWindow(o.title)
@@ -681,12 +675,17 @@ func newFilterSelect(filters []Filter, active Filter, onChange func(Filter)) *wi
 		labels[i] = label
 		byLabel[label] = filter
 	}
-	selectWidget := widget.NewSelect(labels, func(label string) {
+	// Set the initial choice before wiring the callback: the browser was
+	// already built with the active filter, and firing onChange here would
+	// re-read the folder (or, for a network folder still loading in the
+	// background, abandon that load).
+	selectWidget := widget.NewSelect(labels, nil)
+	selectWidget.SetSelected(active.Label())
+	selectWidget.OnChanged = func(label string) {
 		if onChange != nil {
 			onChange(byLabel[label])
 		}
-	})
-	selectWidget.SetSelected(active.Label())
+	}
 	return selectWidget
 }
 

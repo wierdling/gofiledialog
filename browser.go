@@ -39,9 +39,22 @@ type Browser struct {
 	views []entryView
 
 	viewMode  ViewMode
-	stack     *fyne.Container
+	stack     *fyne.Container // viewStack plus the loading overlay
+	viewStack *fyne.Container // the five views; exactly one is visible
 	thumbs    *thumbnailer
 	closeOnce sync.Once
+	closed    bool
+
+	// asyncLoad makes navigation read folders on a background goroutine,
+	// with a "Loading…" overlay, instead of blocking the UI. Dialogs enable
+	// it; a Browser from NewBrowser stays synchronous so its navigation
+	// methods report errors directly.
+	asyncLoad bool
+	// loadSeq identifies the newest folder load. Any newer navigation, a
+	// Cancel, or a direct applyListing bumps it, so a slow load that
+	// finishes later is discarded instead of replacing what's on screen.
+	loadSeq uint64
+	overlay *loadingOverlay
 
 	columns []Column
 	sortCol ColumnID
@@ -82,6 +95,21 @@ type Browser struct {
 
 // NewBrowser creates a Browser listing startDir.
 func NewBrowser(startDir string) (*Browser, error) {
+	return newBrowser(startDir, nil, nil, false)
+}
+
+// newBrowser creates a Browser with optional persisted settings and file
+// filter already applied, so startDir is listed exactly once. (Listing,
+// sorting and refreshing every view is the dominant cost of opening a large
+// folder, so building first and re-listing for settings and filter tripled
+// it.)
+//
+// With async set, later navigation loads folders in the background (see
+// asyncLoad). The first listing is also done in the background when
+// startDir is on a network location, falling back to the home folder if it
+// can't be read; a local startDir is listed immediately so the dialog opens
+// populated.
+func newBrowser(startDir string, settings *Settings, filter func(FileEntry) bool, async bool) (*Browser, error) {
 	b := &Browser{
 		selectedRow:  -1,
 		selectedRows: make(map[string]bool),
@@ -102,14 +130,122 @@ func NewBrowser(startDir string) (*Browser, error) {
 	}
 	b.views = []entryView{b.table, b.list, b.grids[ViewSmallIcons], b.grids[ViewMediumIcons], b.grids[ViewLargeIcons]}
 
-	b.stack = container.NewStack(b.table, b.list,
+	b.viewStack = container.NewStack(b.table, b.list,
 		b.grids[ViewSmallIcons], b.grids[ViewMediumIcons], b.grids[ViewLargeIcons])
+	b.overlay = newLoadingOverlay(b.CancelLoading)
+	b.stack = container.NewStack(b.viewStack, b.overlay.root)
+	if settings != nil {
+		b.loadSettings(*settings)
+	}
+	b.filter = filter
 	b.showActiveView()
 
+	startDir = filepath.Clean(startDir)
+	if async && isSlowPath(startDir) {
+		b.asyncLoad = true
+		b.dir = startDir
+		b.loadDir(startDir, func(entries []FileEntry) {
+			b.pushHistory(startDir)
+			b.applyListing(startDir, entries)
+		}, func(err error) {
+			b.reportError(err)
+			if home := defaultStartDir(); filepath.Clean(home) != startDir {
+				_ = b.NavigateTo(home)
+			}
+		})
+		return b, nil
+	}
 	if err := b.NavigateTo(startDir); err != nil {
 		return nil, err
 	}
+	b.asyncLoad = async
 	return b, nil
+}
+
+// loadDir lists dir and passes the entries to commit. Synchronously, a
+// listing error is returned. With asyncLoad, it returns nil at once: the
+// listing runs on a background goroutine (an unreachable network folder can
+// take ~20 seconds to fail), the loading overlay appears if it takes longer
+// than loadingOverlayDelay, and commit or onErr (default: OnError) runs on
+// the UI goroutine afterwards unless a newer load or Cancel superseded it.
+func (b *Browser) loadDir(dir string, commit func([]FileEntry), onErr func(error)) error {
+	if !b.asyncLoad {
+		entries, err := listDir(dir, b.showHidden, b.filter)
+		if err != nil {
+			return err
+		}
+		commit(entries)
+		return nil
+	}
+	if onErr == nil {
+		onErr = b.reportError
+	}
+	b.loadSeq++
+	seq := b.loadSeq
+	showHidden, filter := b.showHidden, b.filter
+	time.AfterFunc(loadingOverlayDelay, func() {
+		fyne.Do(func() {
+			if seq == b.loadSeq && !b.closed {
+				b.overlay.show(dir)
+				// The overlay has never been drawn while hidden, so the
+				// window doesn't know about it yet; repaint via its parent.
+				if c := fyne.CurrentApp().Driver().CanvasForObject(b.stack); c != nil {
+					c.Refresh(b.stack)
+				}
+			}
+		})
+	})
+	go func() {
+		entries, err := backgroundListDir(dir, showHidden, filter)
+		fyne.Do(func() {
+			if seq != b.loadSeq || b.closed {
+				return
+			}
+			b.loadSeq++ // stop the pending overlay timer from showing it
+			b.overlay.hide()
+			if err != nil {
+				onErr(err)
+				return
+			}
+			commit(entries)
+		})
+	}()
+	return nil
+}
+
+// backgroundListDir is the listing used by background loads; tests replace
+// it to simulate slow or failing folders.
+var backgroundListDir = func(dir string, showHidden bool, filter func(FileEntry) bool) ([]FileEntry, error) {
+	return listDir(dir, showHidden, filter)
+}
+
+// Loading reports whether a background folder load is in progress.
+func (b *Browser) Loading() bool {
+	return b.overlay != nil && b.overlay.visible()
+}
+
+// CancelLoading abandons the folder load in progress, if any, and keeps the
+// current listing. The underlying read can't be interrupted, so it finishes
+// on its own and its result is discarded.
+func (b *Browser) CancelLoading() {
+	b.loadSeq++
+	if b.overlay != nil {
+		b.overlay.hide()
+	}
+}
+
+func (b *Browser) reportError(err error) {
+	if b.OnError != nil {
+		b.OnError(err)
+	}
+}
+
+func (b *Browser) pushHistory(dir string) {
+	if b.histIndex >= 0 {
+		b.history = b.history[:b.histIndex+1]
+	}
+	b.history = append(b.history, dir)
+	b.histIndex = len(b.history) - 1
 }
 
 // VisibleColumns returns the currently visible columns in display order.
@@ -149,12 +285,8 @@ func (b *Browser) SetColumnVisible(id ColumnID, visible bool) {
 // directory. Directories are always shown so users can keep navigating.
 func (b *Browser) SetFilter(filter func(FileEntry) bool) error {
 	b.filter = filter
-	entries, err := listDir(b.dir, b.showHidden, b.filter)
-	if err != nil {
-		return err
-	}
-	b.applyListing(b.dir, entries)
-	return nil
+	dir := b.dir
+	return b.loadDir(dir, func(entries []FileEntry) { b.applyListing(dir, entries) }, nil)
 }
 
 // SetMultiSelect controls whether regular files can be selected with the
@@ -212,19 +344,24 @@ func (b *Browser) columnByID(id ColumnID) Column {
 // current directory so the changes take effect. It must be called before
 // the dialog is shown, and does not itself trigger OnSettingsChanged.
 func (b *Browser) applySettings(s Settings) {
+	b.loadSettings(s)
+	b.showActiveView()
+
+	if entries, err := listDir(b.dir, b.showHidden, b.filter); err == nil {
+		b.applyListing(b.dir, entries)
+	}
+	b.table.Refresh()
+}
+
+// loadSettings copies persisted state into b without re-listing.
+func (b *Browser) loadSettings(s Settings) {
 	s = normalizeSettings(s)
 	b.columns = columnsFromSettings(s.Columns)
 	b.sortCol = s.SortColumn
 	b.sortAsc = s.SortAscending
 	b.showHidden = s.ShowHidden
 	b.viewMode = viewModeFromString(s.ViewMode)
-	b.showActiveView()
-
-	if entries, err := listDir(b.dir, b.showHidden, b.filter); err == nil {
-		b.applyListing(b.dir, entries)
-	}
 	b.refreshColumnWidths()
-	b.table.Refresh()
 }
 
 func columnsFromSettings(settings []ColumnSetting) []Column {
@@ -258,17 +395,10 @@ func columnsFromSettings(settings []ColumnSetting) []Column {
 // dir onto the navigation history (discarding any forward history).
 func (b *Browser) NavigateTo(dir string) error {
 	dir = filepath.Clean(dir)
-	entries, err := listDir(dir, b.showHidden, b.filter)
-	if err != nil {
-		return err
-	}
-	if b.histIndex >= 0 {
-		b.history = b.history[:b.histIndex+1]
-	}
-	b.history = append(b.history, dir)
-	b.histIndex = len(b.history) - 1
-	b.applyListing(dir, entries)
-	return nil
+	return b.loadDir(dir, func(entries []FileEntry) {
+		b.pushHistory(dir)
+		b.applyListing(dir, entries)
+	}, nil)
 }
 
 // Up navigates to the parent of the current directory, if any.
@@ -310,13 +440,9 @@ func (b *Browser) CanGoForward() bool {
 // re-lists the current directory.
 func (b *Browser) ToggleShowHidden(show bool) error {
 	b.showHidden = show
-	entries, err := listDir(b.dir, b.showHidden, b.filter)
-	if err != nil {
-		return err
-	}
-	b.applyListing(b.dir, entries)
 	b.settingsChanged()
-	return nil
+	dir := b.dir
+	return b.loadDir(dir, func(entries []FileEntry) { b.applyListing(dir, entries) }, nil)
 }
 
 // ShowHidden reports whether hidden files/directories are currently listed.
@@ -326,13 +452,10 @@ func (b *Browser) ShowHidden() bool {
 
 func (b *Browser) goToHistoryIndex(idx int) error {
 	dir := b.history[idx]
-	entries, err := listDir(dir, b.showHidden, b.filter)
-	if err != nil {
-		return err
-	}
-	b.histIndex = idx
-	b.applyListing(dir, entries)
-	return nil
+	return b.loadDir(dir, func(entries []FileEntry) {
+		b.histIndex = idx
+		b.applyListing(dir, entries)
+	}, nil)
 }
 
 // applyListing updates the browser's displayed contents. It does not touch
@@ -341,6 +464,7 @@ func (b *Browser) applyListing(dir string, entries []FileEntry) {
 	// Do not let thumbnails for the previous directory occupy the queue while
 	// the newly visible cells are waiting to be populated.
 	b.thumbs.CancelPending()
+	b.loadSeq++ // a listing applied directly supersedes any pending load
 	sortEntries(entries, b.columnByID(b.sortCol), b.sortAsc)
 	b.dir = dir
 	b.entries = entries
@@ -482,12 +606,8 @@ func (b *Browser) TypeAhead(prefix string) bool {
 }
 
 func (b *Browser) Refresh() error {
-	entries, err := listDir(b.dir, b.showHidden, b.filter)
-	if err != nil {
-		return err
-	}
-	b.applyListing(b.dir, entries)
-	return nil
+	dir := b.dir
+	return b.loadDir(dir, func(entries []FileEntry) { b.applyListing(dir, entries) }, nil)
 }
 
 // Content returns the canvas object to embed in a dialog window.
@@ -499,6 +619,7 @@ func (b *Browser) Content() fyne.CanvasObject {
 // must not be reused.
 func (b *Browser) Close() {
 	b.closeOnce.Do(func() {
+		b.closed = true
 		if b.thumbs != nil {
 			b.thumbs.Close()
 		}
